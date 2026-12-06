@@ -70,6 +70,11 @@ def create_app(archive_dir: str | Path | None = None) -> Flask:
         return jsonify(
             ok=True,
             archive_root=str(archive.root),
+            format=archive.format,
+            layout=archive.layout,
+            final_verify_mode=archive.final_verify_mode,
+            video_copy=archive.has_video_copy,
+            chunk_basis_present=archive.chunk_basis is not None,
             video_size=archive.video_size,
             stripe_count=archive.stripe_count,
             shard_count=len(archive.shards),
@@ -79,15 +84,23 @@ def create_app(archive_dir: str | Path | None = None) -> Flask:
     def api_archive() -> Any:
         return jsonify(
             format=archive.manifest.get("format"),
-            video_file=archive.video_path.name,
+            layout=archive.layout,
+            final_verify_mode=archive.final_verify_mode,
+            video_file=archive.video_path.name if archive.video_path is not None else None,
+            video_copy=archive.has_video_copy,
             video_size=archive.video_size,
             video_sha256=archive.manifest.get("video_sha256"),
             shard_size=archive.shard_size,
             stripe_size=archive.stripe_size,
             stripe_count=archive.stripe_count,
             data_shards_per_stripe=2,
+            chunk_size=archive.chunk_size,
+            chunk_count=(archive.chunk_basis or {}).get("chunk_count", 0),
+            chunk_basis_present=archive.chunk_basis is not None,
+            chunk_basis_error=archive.chunk_basis_error,
             parity_rule=archive.manifest.get("parity_rule"),
             shards=sorted(archive.shards.values(), key=lambda m: m["key"]),
+            chunks=archive.chunk_entries(),
         )
 
     # ---------- 页面 ----------

@@ -2,17 +2,27 @@
 {% block title %}条带归档 · 冷库取回台{% endblock %}
 {% block content %}
 <section class="hero">
-  <h1>条带归档与各片摘要</h1>
+  <h1>条带归档与校验资料</h1>
   <p class="muted">
-    归档目录 <code>{{ archive.root }}</code>；录像
-    <code>{{ archive.video_path.name }}</code>（{{ archive.video_size }} 字节）。
-    每条带一行：data0、data1 为两份数据片，parity 为 <code>data0 XOR data1</code> 校验片。
-    所有文件落盘后只读，摘要记录于 <code>manifest.json</code>。
+    归档目录 <code>{{ archive.root }}</code>；格式 <code>{{ archive.format }}</code>。
+    {% if archive.has_video_copy %}
+    本归档为<b>旧版（v1）</b>，另保存整份录像 <code>{{ archive.video_path.name }}</code>
+    （{{ archive.video_size }} 字节），旧任务终验读取其对应区间。
+    {% else %}
+    本归档为<b>新版（v2 · 仅条带片）</b>：<b>不含整份录像副本</b>，
+    逻辑录像 {{ archive.video_size }} 字节完全由 {{ archive.stripe_count * 2 }} 份数据片覆盖，
+    另有 {{ archive.stripe_count }} 份 XOR 校验片；终验依据为每片 SHA-256 与
+    <code>{{ archive.manifest.chunk_digest_file or 'chunks.json' }}</code> 中
+    {{ archive.chunk_basis.chunk_count if archive.chunk_basis else 0 }} 个位置锚定
+    {{ archive.chunk_size }} B 分块摘要。
+    {% endif %}
+    所有归档文件落盘后只读，摘要记录于 <code>manifest.json</code>。
   </p>
-  <p class="mono small">录像 SHA-256：{{ archive.manifest.video_sha256 }}</p>
+  <p class="mono small">逻辑录像 SHA-256（仅摘要，不存副本）：{{ archive.manifest.video_sha256 }}</p>
 </section>
 
 <section class="card">
+  <h2>条带片清单（{{ archive.stripe_count * 3 }} 片）</h2>
   <div class="table-wrap digest-table">
     <table class="table">
       <thead>
@@ -47,5 +57,42 @@
       </tbody>
     </table>
   </div>
+</section>
+
+<section class="card">
+  <h2>位置锚定分块摘要（终验依据 · {{ archive.chunk_size }} B/块）</h2>
+  {% if archive.chunk_basis %}
+  <p class="muted">
+    每块摘要对应原录像全局位置
+    <code>[offset, offset+size)</code>；新归档终验时只核对请求区间覆盖的块，
+    并用本次取回的已验片重建规范区间，逐字节比对待下载结果，从而拦截拼接错序与错位。
+    资料文件：<code>{{ archive.chunk_basis.file }}</code>（{{ archive.chunk_basis.chunk_count }} 块）。
+  </p>
+  <details>
+    <summary class="btn btn-ghost btn-sm">展开 / 收起全部 {{ archive.chunk_basis.chunk_count }} 个分块摘要</summary>
+    <div class="table-wrap chunk-table">
+      <table class="table">
+        <thead>
+          <tr><th>块索引</th><th>原录像偏移 offset</th><th>大小</th><th>SHA-256</th></tr>
+        </thead>
+        <tbody>
+        {% for c in archive.chunk_entries() %}
+          <tr>
+            <td class="num">{{ c.index }}</td>
+            <td class="mono num">[{{ c.offset }}, {{ c.offset + c.size }})</td>
+            <td class="num">{{ c.size }}</td>
+            <td class="mono digest" title="{{ c.sha256 }}">{{ c.sha256[:28] }}…</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% else %}
+  <div class="alert alert-error">
+    分块摘要依据缺失或无法解析（{{ archive.chunk_basis_error or 'chunks.json 不存在' }}）；
+    本归档上发起的新格式终验任务将失败且不可下载。
+  </div>
+  {% endif %}
 </section>
 {% endblock %}

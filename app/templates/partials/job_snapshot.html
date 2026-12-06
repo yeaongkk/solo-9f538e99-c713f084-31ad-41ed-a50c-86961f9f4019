@@ -1,10 +1,18 @@
-{# 任务页服务端首屏快照：j 为 Job.to_dict()；job.js 首次轮询后会整体接管渲染。 #}
-{% macro snapshot(j) %}
+{# 任务页服务端首屏快照：j 为 Job.to_dict()；archive 提供几何参数；job.js 首次轮询后会整体接管渲染。 #}
+{% macro snapshot(j, archive) %}
+{% set fv = j.final_verify %}
+{% set ss = archive.shard_size if archive is defined and archive else 65536 %}
 {% if j.status == 'failed' %}
 <div class="alert alert-error"><b>{{ j.reason_label or j.reason }}：</b>{{ j.message }}</div>
 {% elif j.status == 'ready' and j.result and j.result.match_source %}
 <div class="alert alert-ok"><b>取回完成：</b>区间 {{ j.params.start }}–{{ j.params.end }} 字节
-  （{{ j.result.length }} B）已在时限内取齐，原片与重建片摘要全部通过，组装结果与原片一致。</div>
+  （{{ j.result.length }} B）已在时限内取齐；片级摘要与重建摘要全部通过，
+  {% if j.result.verify_mode == 'chunk_digests' %}
+  并经 <b>chunks.json 位置分块终验</b>（{{ j.result.position_blocks }} 块 / {{ j.result.final_bytes_hashed }} B）按原录像位置核对一致，无整份录像副本参与。
+  {% else %}
+  组装结果与旧归档原录像对应区间逐字节一致。
+  {% endif %}
+</div>
 {% else %}
 <div class="alert alert-warn">任务{{ '运行中' if j.status == 'running' else '排队中' }}：本页每 0.6s 自动刷新；
   超时或失败后迟到的片不会改变结果。</div>
@@ -13,11 +21,12 @@
 <div class="card">
   <h2>请求参数</h2>
   <div class="param-chips">
-    <span class="chip">区间 <b>{{ j.params.start }} – {{ j.params.end }}</b>（{{ j.params.length }} B）</span>
+    <span class="chip">区间 <b>{{ j.params.start }} – {{ j.params.end }}</b>（{{ j.params.length }} B，{{ '起止点落片内' if (j.params.start % ss) or (j.params.end % ss) else '片边界对齐' }}）</span>
     <span class="chip">时限 <b>{{ j.params.time_limit }}s</b></span>
     <span class="chip">读片上限 <b>{{ j.params.max_reads }}</b></span>
     {% if j.params.delay_ref and j.params.delay_ms %}<span class="chip">延迟片 <b>{{ j.params.delay_ref }}</b> +{{ j.params.delay_ms }}ms</span>{% endif %}
     {% if j.params.corrupt_ref %}<span class="chip">损坏片 <b>{{ j.params.corrupt_ref }}</b></span>{% endif %}
+    {% if j.params.stitch_fault %}<span class="chip chip-warn">拼接故障注入 <b>{{ j.params.stitch_fault }}</b></span>{% endif %}
   </div>
 </div>
 
@@ -40,16 +49,45 @@
     <div class="m-sub">终态后到达，已忽略</div></div>
 </div>
 
+{% if fv %}
+<div class="card verify-card {{ 'verify-ok' if fv.ok else 'verify-bad' }}">
+  <h2>终验（按原录像位置核对待下载字节）</h2>
+  <div class="verify-head">
+    {% if fv.ok %}
+    <span class="tag tag-ok">终验通过</span>
+    {% else %}
+    <span class="tag tag-bad">{{ fv.reason_label or fv.reason or '终验失败' }}</span>
+    {% endif %}
+    <span class="chip">依据：{{ '位置分块摘要 chunks.json' if fv.mode == 'chunk_digests' else '旧归档原录像区间' }}</span>
+    {% if fv.blocks_checked %}<span class="chip">核对块/段：<b>{{ fv.blocks_checked }}</b></span>{% endif %}
+    {% if fv.bytes_hashed %}<span class="chip">终验处理字节：<b>{{ fv.bytes_hashed }}</b> B</span>{% endif %}
+    {% if fv.stitch_fault_injected %}<span class="chip chip-warn">本次注入拼接故障：{{ fv.stitch_fault_injected }}</span>{% endif %}
+  </div>
+  <p class="verify-message {{ 'ok-text' if fv.ok else 'bad-text' }}">{{ fv.message }}</p>
+  {% if fv.actual_sha256 %}
+  <div class="verify-hash mono small">
+    待下载字节 SHA-256：<code>{{ fv.actual_sha256 }}</code><br>
+    位置参考 SHA-256：<code>{{ fv.reference_sha256 }}</code>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
 <div class="card">
   <h2>下载整段</h2>
   <div class="download-box">
     {% if j.status == 'ready' and j.result %}
     <a class="btn btn-primary btn-lg" href="{{ j.result.download_url }}">⬇ 下载 {{ j.result.length }} 字节原始字节</a>
     <div class="download-meta">SHA-256：<code>{{ j.result.sha256 }}</code><br>
-      与原片区间摘要{{ '一致 ✓' if j.result.match_source else '不一致 ✕' }}</div>
+      {% if j.result.verify_mode == 'chunk_digests' %}
+      与位置分块终验参考摘要{{ '一致 ✓（无整份录像副本）' if j.result.match_source else '不一致 ✕' }}
+      {% else %}
+      与原片区间摘要{{ '一致 ✓' if j.result.match_source else '不一致 ✕' }}
+      {% endif %}
+    </div>
     {% else %}
     <button class="btn btn-primary btn-lg" disabled>⬇ 暂不可下载</button>
-    <div class="download-meta">{% if j.status == 'failed' %}任务已失败（{{ j.reason_label or j.reason }}），下载闸门关闭；迟到结果不会恢复本任务。{% else %}取齐并通过全部摘要校验后出现下载按钮。{% endif %}</div>
+    <div class="download-meta">{% if j.status == 'failed' %}任务已失败（{{ j.reason_label or j.reason }}），下载闸门关闭；迟到结果不会恢复本任务。{% else %}取齐并通过全部摘要与位置终验后出现下载按钮。{% endif %}</div>
     {% endif %}
   </div>
 </div>

@@ -1,5 +1,9 @@
 """引擎直连自测：用小型临时归档验证跨条带、重建、限额、迟到语义。
 
+本文件固定使用 **legacy（v1，含 sample_video.bin）** 归档，覆盖旧归档
+“原录像对应区间终验”路径；新 shardonly（v2，分块位置终验）路径见
+``tests/test_shardonly.py``。
+
 运行：python3 -m unittest discover -s tests -v
 """
 from __future__ import annotations
@@ -21,7 +25,9 @@ class EngineTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / "archive"
-        build_archive(self.root, shard_size=self.SHARD, stripe_count=self.STRIPES)
+        # 旧归档布局：保留整份录像，终验走原片区间。
+        build_archive(self.root, shard_size=self.SHARD, stripe_count=self.STRIPES,
+                      layout="legacy", chunk_size=256)
         self.archive = Archive(self.root)
         self.store = JobStore()
         self.S = 2 * self.SHARD

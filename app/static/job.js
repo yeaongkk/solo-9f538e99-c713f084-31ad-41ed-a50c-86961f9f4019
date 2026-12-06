@@ -91,32 +91,70 @@
         "：</b>" + esc(job.message) + "</div>";
     }
     if (job.status === "ready" && job.result && job.result.match_source) {
+      var modeText = job.result.verify_mode === "chunk_digests"
+        ? "并经 chunks.json 位置分块终验（" + job.result.position_blocks + " 块 / " +
+          job.result.final_bytes_hashed + " B）按原录像位置核对一致，无整份录像副本参与。"
+        : "组装结果与旧归档原录像对应区间 SHA-256 一致。";
       return '<div class="alert alert-ok"><b>取回完成：</b>区间 ' +
         job.params.start + "–" + job.params.end + " 字节（" + job.result.length +
-        " B）已在时限内取齐；原片读取与 XOR 重建片摘要全部通过，组装结果与只读原片 SHA-256 一致。</div>";
+        " B）已在时限内取齐；原片读取与 XOR 重建片摘要全部通过，" + modeText + "</div>";
     }
     if (job.status === "running") {
       return '<div class="alert alert-warn">任务运行中：每发出一片读取立即占用次数；' +
-        "请等待原片返回或额度内重建。超时/失败后迟到的片不会改变结果。</div>";
+        "请等待原片返回或额度内重建。片验过后还有按原录像位置的终验；超时/失败后迟到的片不会改变结果。</div>";
     }
     return "";
   }
 
+  function renderFinalVerify(job) {
+    var fv = job.final_verify;
+    if (!fv) return "";
+    var head;
+    if (fv.ok) {
+      head = '<span class="tag tag-ok">终验通过</span>';
+    } else {
+      head = '<span class="tag tag-bad">' + esc(fv.reason_label || fv.reason || "终验失败") + "</span>";
+    }
+    var chips = [
+      '<span class="chip">依据：' + (fv.mode === "chunk_digests"
+        ? "位置分块摘要 chunks.json" : "旧归档原录像区间") + "</span>",
+      fv.blocks_checked ? '<span class="chip">核对块/段：<b>' + fv.blocks_checked + "</b></span>" : null,
+      fv.bytes_hashed ? '<span class="chip">终验处理字节：<b>' + fv.bytes_hashed + " B</b></span>" : null,
+      fv.stitch_fault_injected ? '<span class="chip chip-warn">本次注入拼接故障：' +
+        esc(fv.stitch_fault_injected) + "</span>" : null
+    ].filter(Boolean).join("");
+    var hashes = fv.actual_sha256
+      ? '<div class="verify-hash mono small">待下载字节 SHA-256：<code>' + esc(fv.actual_sha256) +
+        "</code><br>位置参考 SHA-256：<code>" + esc(fv.reference_sha256 || "") + "</code></div>"
+      : "";
+    return (
+      '<div class="card verify-card ' + (fv.ok ? "verify-ok" : "verify-bad") + '">' +
+        "<h2>终验（按原录像位置核对待下载字节）</h2>" +
+        '<div class="verify-head">' + head + chips + "</div>" +
+        '<p class="verify-message ' + (fv.ok ? "ok-text" : "bad-text") + '">' + esc(fv.message || "") + "</p>" +
+        hashes +
+      "</div>"
+    );
+  }
+
   function renderDownload(job) {
     if (job.status === "ready" && job.result) {
+      var matchText = job.result.verify_mode === "chunk_digests"
+        ? "与位置分块终验参考摘要" + (job.result.match_source ? "一致 ✓（无整份录像副本）" : "不一致 ✕")
+        : "与原片区间摘要" + (job.result.match_source ? "一致 ✓" : "不一致 ✕");
       return (
         '<div class="card"><h2>下载整段</h2>' +
         '<div class="download-box">' +
           '<a class="btn btn-primary btn-lg" href="' + esc(job.result.download_url) + '">⬇ 下载 ' +
             job.result.length + " 字节原始字节</a>" +
           '<div class="download-meta">SHA-256：<code>' + esc(job.result.sha256) + "</code><br>" +
-          "与原片区间摘要" + (job.result.match_source ? "一致 ✓" : "不一致 ✕") + "</div>" +
+          matchText + "</div>" +
         "</div></div>"
       );
     }
     var reason = job.status === "failed"
       ? "任务已失败（" + esc(job.reason_label || job.reason) + "），下载闸门关闭；迟到结果不会恢复本任务。"
-      : "取齐并通过全部摘要校验后，这里会出现下载按钮。";
+      : "取齐并通过全部摘要与位置终验后，这里会出现下载按钮。";
     return (
       '<div class="card"><h2>下载整段</h2>' +
       '<div class="download-box">' +
@@ -133,8 +171,9 @@
       "时限 <b>" + p.time_limit + "s</b>",
       "读片上限 <b>" + p.max_reads + "</b>",
       p.delay_ref ? "延迟片 <b>" + esc(p.delay_ref) + "</b> +" + p.delay_ms + "ms" : null,
-      p.corrupt_ref ? "损坏片 <b>" + esc(p.corrupt_ref) + "</b>" : null
-    ].filter(Boolean).map(function (c) { return '<span class="chip">' + c + "</span>"; }).join("");
+      p.corrupt_ref ? "损坏片 <b>" + esc(p.corrupt_ref) + "</b>" : null,
+      p.stitch_fault ? "拼接故障注入 <b>" + esc(p.stitch_fault) + "</b>" : null
+    ].filter(Boolean).map(function (c) { return '<span class="chip' + (c.indexOf("拼接") === 0 ? " chip-warn" : "") + '">' + c + "</span>"; }).join("");
     return '<div class="card"><h2>请求参数</h2><div class="param-chips">' + chips + "</div></div>";
   }
 
@@ -201,6 +240,7 @@
       renderAlert(job) +
       renderParams(job) +
       renderMetrics(job) +
+      renderFinalVerify(job) +
       renderDownload(job) +
       renderRecords(job) +
       renderRebuilds(job);

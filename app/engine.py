@@ -12,7 +12,14 @@
    任务已终态，会把该次读取标记为 ``late_ignored``（迟到片），
    但任何迟到结果都不能把 failed 任务翻回 ready——下载接口只认 ready。
 5. 只有请求区间内所有必需数据片都拿到“校验通过的原片或重建片”，
-   且组装结果与只读原片区间逐字节一致，任务才进入 ready。
+   且**终验按原录像位置核对待下载字节**一致，任务才进入 ready：
+   - 新归档（shardonly，无整份副本）：用本次取回已获得的片 + chunks.json
+     位置分块摘要做终验，拦截拼接错序/错位；
+   - 旧归档（legacy）：与 sample_video.bin 对应区间逐字节比对。
+   终验依据缺失或终验不符一律 failed，下载闸门只认 ready。
+6. ``stitch_fault`` 是仅作用于本次任务组装路径的演示/自测注入
+   （swap=交换前两个拼接位的片来源；shift=首段落点平移 16 字节），
+   片级摘要仍然全部通过，用于证明终验能拦住错拼。
 """
 from __future__ import annotations
 
@@ -43,10 +50,15 @@ REASON_LABELS = {
     "timeout": "超过取回时限",
     "quota": "读片次数上限已用尽",
     "verify_failed": "摘要校验失败",
+    "final_verify_failed": "终验位置核对不符（错序/错位）",
+    "verify_basis_missing": "终验校验依据缺失",
     "unrecoverable": "损坏范围超出 XOR 重建能力",
     "read_error": "读片发生 I/O 错误",
     "internal": "引擎内部错误",
 }
+
+STITCH_FAULTS = ("swap", "shift")
+STITCH_SHIFT_BYTES = 16
 
 
 @dataclass
@@ -58,6 +70,7 @@ class RetrievalParams:
     delay_ref: Optional[str]   # 要加延迟的片 key，如 "3:data0"
     delay_ms: int
     corrupt_ref: Optional[str] # 要模拟损坏的片 key
+    stitch_fault: Optional[str] = None  # 组装故障注入：None | "swap" | "shift"
 
     @property
     def length(self) -> int:
@@ -137,6 +150,16 @@ class RetrievalParams:
             if corrupt_ref not in archive.shards:
                 raise ValueError(f"损坏片不在归档清单中：{corrupt_ref}")
 
+        stitch_raw = raw("stitch_fault", "")
+        if stitch_raw in ("", "none", "off", "无"):
+            stitch_fault: Optional[str] = None
+        elif stitch_raw in STITCH_FAULTS:
+            stitch_fault = stitch_raw
+        else:
+            raise ValueError(
+                f"拼接故障注入参数非法：{stitch_raw!r}，应为 {STITCH_FAULTS} 之一或留空"
+            )
+
         return cls(
             start=start,
             end=end,
@@ -145,6 +168,7 @@ class RetrievalParams:
             delay_ref=delay_ref,
             delay_ms=delay_ms,
             corrupt_ref=corrupt_ref,
+            stitch_fault=stitch_fault,
         )
 
 
@@ -201,6 +225,77 @@ def build_plan(archive: Archive, start: int, end: int) -> list[StripePlan]:
     return plans
 
 
+@dataclass(frozen=True)
+class CopyOp:
+    """一次“已验片 -> 结果缓冲区”的拷贝操作（位置全部按原录像坐标推导）。"""
+
+    ref_key: str
+    dst: int       # 在结果缓冲区中的起始下标（相对请求区间起点）
+    src_lo: int    # 在片内的起始偏移
+    length: int    # 拷贝字节数
+
+
+def build_copy_ops(
+    params: RetrievalParams, archive: Archive, plans: list[StripePlan]
+) -> list[CopyOp]:
+    """把取回计划展开为有序拷贝操作；首尾片允许只拷片内子区间（端点落片内）。"""
+    ops: list[CopyOp] = []
+    for plan in plans:
+        for need in plan.needs:
+            k_offset = 0 if need.ref.role == "data0" else archive.shard_size
+            shard_global_start = plan.stripe * archive.stripe_size + k_offset
+            dst = shard_global_start + need.req_lo - params.start
+            ops.append(
+                CopyOp(
+                    ref_key=need.ref.key,
+                    dst=dst,
+                    src_lo=need.req_lo,
+                    length=need.req_hi - need.req_lo,
+                )
+            )
+    return ops
+
+
+def assemble_result(
+    params: RetrievalParams,
+    archive: Archive,
+    plans: list[StripePlan],
+    verified: dict[str, bytes],
+    stitch_fault: Optional[str] = None,
+) -> bytes:
+    """按片内偏移把校验过的片数据组装成区间字节。
+
+    ``stitch_fault`` 仅用于演示/自测终验拦截：
+
+    - ``swap``：把前两个拷贝位的**片来源互换**（模拟拼接错序；各片自身摘要
+      仍全部通过）；
+    - ``shift``：把第一个拷贝段落点向后平移 16 字节（模拟片内错位）。
+
+    两种注入都会让位置终验失败；注入不触碰落盘归档。
+    """
+    result = bytearray(params.length)
+    ops = build_copy_ops(params, archive, plans)
+
+    # 错序：前两个拼接位使用彼此的已验片字节（目标位置不变、来源错位）。
+    source_override: dict[int, str] = {}
+    if stitch_fault == "swap" and len(ops) >= 2:
+        source_override[0] = ops[1].ref_key
+        source_override[1] = ops[0].ref_key
+
+    for idx, op in enumerate(ops):
+        shard = verified[source_override.get(idx, op.ref_key)]
+        dst = op.dst
+        length = op.length
+        if stitch_fault == "shift" and idx == 0:
+            # 错位：落点平移；越界部分截掉，保证不破坏缓冲区。
+            dst += STITCH_SHIFT_BYTES
+            length = max(0, min(length, len(result) - dst))
+        if length > 0:
+            result[dst : dst + length] = shard[op.src_lo : op.src_lo + length]
+
+    return bytes(result)
+
+
 class Job:
     """一次取回请求的状态与账本（线程安全）。"""
 
@@ -215,6 +310,7 @@ class Job:
         self.finished_at: Optional[float] = None
         self.result_bytes: Optional[bytes] = None
         self.result: Optional[dict[str, Any]] = None
+        self.final_verify: Optional[dict[str, Any]] = None
 
         self._lock = threading.RLock()
         self._seq = 0
@@ -240,16 +336,32 @@ class Job:
             self.finished_at = time.time()
             return True
 
-    def succeed(self, result_bytes: bytes, sha256_hex: str, source_sha256_hex: str) -> None:
+    def set_final_verify(self, check: dict[str, Any]) -> None:
+        with self._lock:
+            self.final_verify = check
+
+    def succeed(
+        self,
+        result_bytes: bytes,
+        sha256_hex: str,
+        reference_sha256_hex: str,
+        final_verify: Optional[dict[str, Any]] = None,
+    ) -> None:
         with self._lock:
             if self.status == STATUS_FAILED:
                 return  # 已失败的请求绝不因后续结果变可下载
             self.result_bytes = result_bytes
+            self.final_verify = final_verify
             self.result = {
                 "length": len(result_bytes),
                 "sha256": sha256_hex,
-                "source_slice_sha256": source_sha256_hex,
-                "match_source": sha256_hex == source_sha256_hex,
+                # 兼容旧字段名：终验使用的“原录像位置区间”参考摘要
+                # （旧归档=原片区间摘要；新归档=位置分块重建的规范区间摘要）。
+                "source_slice_sha256": reference_sha256_hex,
+                "match_source": sha256_hex == reference_sha256_hex,
+                "verify_mode": (final_verify or {}).get("mode"),
+                "position_blocks": (final_verify or {}).get("blocks_checked"),
+                "final_bytes_hashed": (final_verify or {}).get("bytes_hashed"),
                 "download_url": f"/jobs/{self.id}/download",
             }
             self.status = STATUS_READY
@@ -338,6 +450,11 @@ class Job:
                 if r["status"] in ("digest_mismatch", "error")
             )
             late_count = sum(1 for r in records if r["late_ignored"])
+            final_verify = dict(self.final_verify) if self.final_verify else None
+            if final_verify and final_verify.get("reason"):
+                final_verify["reason_label"] = REASON_LABELS.get(
+                    str(final_verify["reason"]), str(final_verify["reason"])
+                )
             return {
                 "id": self.id,
                 "status": self.status,
@@ -356,6 +473,7 @@ class Job:
                 "reconstruction_count": len(rebuilds),
                 "records": records,
                 "rebuilds": rebuilds,
+                "final_verify": final_verify,
                 "result": dict(self.result) if self.result else None,
             }
 
@@ -589,36 +707,40 @@ def _execute(job: Job, archive: Archive) -> None:
         if job.status != STATUS_RUNNING:
             return
 
-        # 组装请求区间的完整字节（按片内偏移拷贝）。
-        result = bytearray(job.params.length)
-        for plan in plans:
-            for need in plan.needs:
-                shard_data = verified[need.ref.key]
-                k_offset = 0 if need.ref.role == "data0" else archive.shard_size
-                shard_global_start = plan.stripe * archive.stripe_size + k_offset
-                dst = shard_global_start + need.req_lo - job.params.start
-                src_lo = need.req_lo
-                src_hi = need.req_hi
-                result[dst : dst + (src_hi - src_lo)] = shard_data[src_lo:src_hi]
-
-        result_bytes = bytes(result)
+        # 组装请求区间的完整字节（按片内偏移拷贝；起止点可落在片内）。
+        # stitch_fault 仅为演示/自测注入，用于验证终验能拦住错序/错位。
+        result_bytes = assemble_result(
+            job.params, archive, plans, verified, job.params.stitch_fault
+        )
         result_sha = sha256_bytes(result_bytes)
-        source_sha = archive.source_slice_digest(job.params.start, job.params.end)
 
-        if result_sha != source_sha:
-            job.fail(
-                "verify_failed",
-                "组装结果与只读原片对应区间的 SHA-256 不一致，拒绝交付",
+        # 终验：按原录像位置核对待下载字节。
+        # 新归档只用本次取回已获得的片 + 校验资料（chunks.json 分块摘要）；
+        # 旧归档用 sample_video.bin 对应区间。依据缺失/不符 -> 失败且不可下载。
+        check = archive.final_verify(
+            job.params.start, job.params.end, result_bytes, verified
+        )
+        fv = check.to_dict()
+        fv["stitch_fault_injected"] = job.params.stitch_fault
+        job.set_final_verify(fv)
+
+        if not check.ok:
+            logger.warning(
+                "job %s final verify failed: reason=%s mode=%s blocks=%s msg=%s",
+                job.id, check.reason, check.mode, check.blocks_checked, check.message,
             )
+            job.fail(check.reason or "final_verify_failed", check.message)
             return
 
-        job.succeed(result_bytes, result_sha, source_sha)
+        job.succeed(result_bytes, result_sha, check.reference_sha256 or result_sha, fv)
         logger.info(
-            "job %s ready: range=[%d,%d) reads=%d elapsed=%.0fms",
+            "job %s ready: range=[%d,%d) reads=%d final_mode=%s blocks=%d elapsed=%.0fms",
             job.id,
             job.params.start,
             job.params.end,
             job.reads_issued,
+            check.mode,
+            check.blocks_checked,
             job.elapsed_ms(),
         )
     except Exception as exc:  # noqa: BLE001 - 兜底，保证任务一定进入终态

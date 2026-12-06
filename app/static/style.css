@@ -214,3 +214,18 @@ select option { background: var(--card); color: var(--text); }
   .grid-two { grid-template-columns: 1fr; }
   .hero h1 { font-size: 22px; }
 }
+
+/* ---- 终验面板 / 分块摘要 / 故障 chip（第二轮：无副本归档） ---- */
+.verify-card { border-width: 1px; }
+.verify-ok { border-color: rgba(52, 211, 153, 0.5); background: linear-gradient(180deg, rgba(52, 211, 153, 0.07), var(--card)); }
+.verify-bad { border-color: rgba(248, 113, 113, 0.55); background: linear-gradient(180deg, rgba(248, 113, 113, 0.08), var(--card)); }
+.verify-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.verify-message { margin: 6px 0; font-size: 13.5px; line-height: 1.65; }
+.ok-text { color: #a7f3d0; }
+.bad-text { color: #fecaca; }
+.verify-hash { margin-top: 8px; color: var(--muted); line-height: 1.7; word-break: break-all; }
+.chip-warn { border-color: rgba(251, 191, 36, 0.5); background: rgba(251, 191, 36, 0.12); }
+.chip-warn b { color: var(--warn); }
+.chunk-table { max-height: 460px; overflow: auto; }
+.chunk-table thead th { position: sticky; top: 0; background: var(--card); z-index: 1; }
+details > summary { cursor: pointer; margin: 10px 0 4px; list-style-position: inside; }

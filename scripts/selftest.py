@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """冷库取回台端到端自测（仅用 Python 标准库）。
 
-覆盖交付要求的三类核心场景 + 迟到片语义：
+覆盖交付要求的核心场景 + 第二轮“无整份副本新归档”语义：
 
   A. 跨条带读取：区间跨越 4 个条带、恰好 6 个数据片，全部原片摘要通过，
-     下载字节与任务结果摘要一致（引擎同时与只读原片区间比对）。
+     下载字节与任务结果摘要一致；并核对任务返回的终验记录
+     （新归档=chunks.json 位置分块终验，旧归档=原片区间终验），
+     新归档下还用 /api/archive 的分块摘要独立逐块复核下载字节。
   B. 坏片重建：仅取条带 5 的 data0，注入损坏 -> 原片摘要不符 ->
      补读 data1 + parity，XOR 重建并通过摘要；总实发 3 读。
   C. 限额失败：同场景把上限设为 2 -> 发出原片 + 1 片修复读后额度耗尽，
@@ -12,6 +14,14 @@
   D. 时限 + 迟到片：条带 7 data0 延迟 2s、时限 1s -> failed/timeout；
      等迟到读回填后，任务仍 failed、下载仍 409、读片数不再增加。
   E. 参数校验：非法区间 POST /api/jobs 返回 400。
+  F. 错拼拦截：6 片全部摘要通过，但注入 swap 拼接错序 -> 位置终验
+     final_verify_failed，任务 failed，下载 409；shift 错位同样拦截。
+  G. 片内截取 + 无副本归档：起止点落在片内/分块内部的跨条带区间仍成功；
+     新归档（v2）额外断言归档无 sample_video.bin、终验为 chunk_digests，
+     并用分块摘要独立复核下载中所有完整块。
+
+脚本对 v2（仅条带片）与 v1（旧归档含原录像）两种服务端格式都应通过：
+新格式专属断言仅在 /api/archive 报告 final_verify_mode=chunk_digests 时执行。
 
 用法：
     python3 scripts/selftest.py [BASE_URL]
@@ -102,6 +112,33 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_download_against_chunks(dl: bytes, start: int, end: int,
+                                   chunks_by_index: dict[int, dict[str, Any]],
+                                   chunk_size: int) -> tuple[int, int, list[str]]:
+    """用位置分块摘要独立复核下载字节。
+
+    对区间内**完整覆盖**的分块（块区间完全包含于 [start,end)），直接从下载
+    字节对应位置切出整块算 SHA-256 与清单比对；返回 (核对块数, 失败数, 明细)。
+    首尾不完整块由服务端终验（用已验片重建整块）覆盖。
+    """
+    checked = 0
+    failures: list[str] = []
+    if chunk_size <= 0:
+        return 0, 0, ["chunk_size=0"]
+    for index, meta in chunks_by_index.items():
+        off = int(meta["offset"])
+        size = int(meta["size"])
+        block_lo, block_hi = off, off + size
+        if block_lo < start or block_hi > end:
+            continue  # 边界不完整块
+        pos = block_lo - start
+        block = dl[pos : pos + size]
+        checked += 1
+        if len(block) != size or sha256_hex(block) != meta["sha256"]:
+            failures.append(f"chunk#{index}@{off}")
+    return checked, len(failures), failures
+
+
 def main() -> int:
     print(f"=== 冷库取回台自测  BASE={BASE}  时间={time.strftime('%Y-%m-%d %H:%M:%S')} ===")
 
@@ -120,6 +157,11 @@ def main() -> int:
     S = int(arch["stripe_size"])
     N = int(arch["stripe_count"])
     V = int(arch["video_size"])
+    C = int(arch.get("chunk_size") or 0)
+    fv_mode = arch.get("final_verify_mode") or "source_video"
+    video_copy = bool(arch.get("video_copy"))
+    chunk_list = arch.get("chunks") or []
+    chunks_by_index = {int(c["index"]): c for c in chunk_list}
     shard_list = arch["shards"]
     shards = {s["key"]: s for s in shard_list}
     check("归档几何: 片长 64KiB / 条带=2片 / 录像=N*2*K",
@@ -128,6 +170,19 @@ def main() -> int:
     check("片清单数量 = 3*N 且每片有 sha256",
           len(shard_list) == 3 * N and all(len(s.get("sha256", "")) == 64 for s in shard_list),
           f"shards={len(shard_list)}")
+    check(f"终验模式合法（实际 {fv_mode}）",
+          fv_mode in ("chunk_digests", "source_video"), f"archive={ {k: arch.get(k) for k in ('format','layout','final_verify_mode','video_copy','chunk_basis_present','chunk_size','chunk_count')} }")
+    if fv_mode == "chunk_digests":
+        check("新归档：分块摘要依据齐备且 C 整除片长、块数=V/C",
+              arch.get("chunk_basis_present") is True and C > 0 and K % C == 0
+              and len(chunk_list) == int(arch.get("chunk_count") or 0) == V // C
+              and all(len(c.get("sha256", "")) == 64 for c in chunk_list),
+              f"C={C} chunks={len(chunk_list)} arch_chunk_count={arch.get('chunk_count')}")
+        check("新归档：归档不含整份录像副本（video_file=null / video_copy=false）",
+              arch.get("video_file") is None and video_copy is False,
+              f"video_file={arch.get('video_file')!r} video_copy={video_copy}")
+    else:
+        print(f"      （服务端为旧归档 {arch.get('format')}，终验走 sample_video.bin 原片区间）")
 
     status, _h, index_html = http_request("GET", "/")
     check("GET / 取回页 -> 200 且含表单", status == 200 and "字节区间" in index_html.decode("utf-8", "replace"),
@@ -177,6 +232,28 @@ def main() -> int:
           and dl_headers.get("X-Result-Sha256") == res_a.get("sha256"),
           str({k: v for k, v in dl_headers.items() if k.lower().startswith(('content-disposition', 'x-result'))}))
     print(f"      用时 {job_a['elapsed_ms']} ms，下载 {len(dl_bytes)} B")
+
+    # A9. 终验记录：模式与归档一致，且确实核对了位置块/段。
+    fv_a = job_a.get("final_verify") or {}
+    if fv_mode == "chunk_digests":
+        expect_blocks_a = (a_end - 1) // C - a_start // C + 1
+        check("A9 终验为 chunk_digests 且块数=区间覆盖分块数、终验处理字节>0",
+              fv_a.get("ok") is True and fv_a.get("mode") == "chunk_digests"
+              and fv_a.get("blocks_checked") == expect_blocks_a
+              and fv_a.get("bytes_hashed", 0) >= expect_blocks_a * C - C,
+              f"fv={json.dumps(fv_a, ensure_ascii=False)[:400]} expect_blocks={expect_blocks_a}")
+        # A10. 只用校验资料独立复核下载字节（A 区间与分块对齐，所有块都是完整块）。
+        checked_a, bad_a, detail_a = verify_download_against_chunks(
+            dl_bytes, a_start, a_end, chunks_by_index, C)
+        check("A10 下载字节可被 chunks.json 位置分块摘要逐块独立复核（无原录像）",
+              bad_a == 0 and checked_a == (a_end - a_start) // C,
+              f"checked={checked_a} bad={bad_a} detail={detail_a[:5]}")
+    else:
+        check("A9 旧归档终验为 source_video 且通过（1 个区间段）",
+              fv_a.get("ok") is True and fv_a.get("mode") == "source_video"
+              and fv_a.get("blocks_checked") == 1
+              and fv_a.get("bytes_hashed") == a_end - a_start,
+              f"fv={json.dumps(fv_a, ensure_ascii=False)[:400]}")
 
     # ---- B. 坏片重建 ----
     print("\n[B] 坏片 XOR 重建（条带5 data0 损坏，期望 3 读 + 1 重建）")
@@ -302,6 +379,101 @@ def main() -> int:
     check("E4 非法片标识 -> 400", status == 400, f"status={status} body={bad}")
     status, _h, _b = http_request("GET", "/api/jobs/does-not-exist")
     check("E5 未知任务 -> 404", status == 404, f"status={status}")
+
+    # ---- F. 错拼拦截（各片都验过，终验按位置拦住错序/错位） ----
+    print("\n[F] 错拼拦截：跨条带 6 片全部摘要通过，注入 swap 拼接错序")
+    jid_f = create_job({
+        "start": a_start, "end": a_end,
+        "time_limit": 10, "max_reads": 12, "stitch_fault": "swap",
+    })
+    job_f = wait_job(jid_f, timeout_s=25)
+    fv_f = job_f.get("final_verify") or {}
+    check("F1 错拼任务 failed", job_f["status"] == "failed",
+          f"status={job_f['status']} reason={job_f.get('reason')} msg={job_f.get('message')}")
+    check("F2 失败原因为终验位置核对不符 final_verify_failed",
+          job_f.get("reason") == "final_verify_failed" and fv_f.get("ok") is False
+          and fv_f.get("reason") == "final_verify_failed",
+          f"job_reason={job_f.get('reason')} fv={json.dumps(fv_f, ensure_ascii=False)[:400]}")
+    check("F3 六片读取本身全部摘要通过（证明片验过仍被终验拦截）",
+          job_f["reads_issued"] == 6 and job_f["reconstruction_count"] == 0
+          and all(r["status"] == "ok" and r["digest_ok"] for r in job_f["records"]),
+          json.dumps([(r["ref"], r["status"], r["digest_ok"]) for r in job_f["records"]], ensure_ascii=False))
+    check("F4 终验记录指出位置/拼接不一致",
+          bool(fv_f.get("message")) and ("位置" in fv_f["message"] or "拼接" in fv_f["message"] or "错序" in fv_f["message"]),
+          f"fv.message={fv_f.get('message')}")
+    dl_status_f, dl_bytes_f, _ = download(jid_f)
+    check("F5 错拼任务下载闸门关闭 -> HTTP 409", dl_status_f == 409,
+          f"status={dl_status_f} body={dl_bytes_f[:200]!r}")
+
+    print("\n[F2] 错位拦截：首段落点平移 16 字节（shift）")
+    jid_f2 = create_job({
+        "start": a_start, "end": a_end,
+        "time_limit": 10, "max_reads": 12, "stitch_fault": "shift",
+    })
+    job_f2 = wait_job(jid_f2, timeout_s=25)
+    check("F6 shift 错位同样 failed/final_verify_failed 且下载 409",
+          job_f2["status"] == "failed" and job_f2.get("reason") == "final_verify_failed"
+          and (job_f2.get("final_verify") or {}).get("ok") is False
+          and download(jid_f2)[0] == 409,
+          f"status={job_f2['status']} reason={job_f2.get('reason')} msg={job_f2.get('message')}")
+
+    # ---- G. 片内截取（起止点落片内/分块内部）+ 无整份副本新归档 ----
+    print("\n[G] 片内截取：start/end 均落在片内，跨 4 条带 6 个数据片")
+    g_start = K + 1234          # 条带0 data1（起点 K）片内 +1234，且在 4KiB 块内部
+    g_end = 3 * S + K - 777     # 条带3 data0（终点 3S+K）回退 777，落在末块内部
+    g0_ok = 0 < 1234 < K and 0 < 777 < K
+    g0_detail = f"K={K}"
+    if C > 0:
+        # 新归档：两个端点都不应落在分块边界上（确为“块内”起止）。
+        g0_ok = g0_ok and (g_start % C != 0) and (g_end % C != 0)
+        g0_detail = f"K={K} C={C} g_start%C={g_start % C} g_end%C={g_end % C}"
+    check("G0 片内偏移假设成立（偏移小于片长；新归档下端点非分块对齐）", g0_ok, g0_detail)
+    jid_g = create_job({
+        "start": g_start, "end": g_end,
+        "time_limit": 10, "max_reads": 12,
+    })
+    job_g = wait_job(jid_g, timeout_s=25)
+    fv_g = job_g.get("final_verify") or {}
+    check("G1 片内截取任务 ready", job_g["status"] == "ready",
+          f"status={job_g['status']} reason={job_g.get('reason')} msg={job_g.get('message')}")
+    check("G2 实发 6 片且序列与跨条带计划一致（首尾为片内子段）",
+          job_g["reads_issued"] == 6
+          and [r["ref"] for r in job_g["records"]] == expected_refs
+          and job_g["reconstruction_count"] == 0,
+          f"reads={job_g['reads_issued']} refs={[r['ref'] for r in job_g['records']]}")
+    res_g = job_g.get("result") or {}
+    g_len = g_end - g_start
+    check("G3 结果长度 == 片内区间长度（6K-2011）",
+          res_g.get("length") == g_len == 6 * K - 2011,
+          f"result={res_g.get('length')} expect={g_len}")
+    check("G4 终验通过且模式与归档一致",
+          fv_g.get("ok") is True and fv_g.get("mode") == fv_mode
+          and res_g.get("match_source") is True,
+          f"fv={json.dumps(fv_g, ensure_ascii=False)[:400]}")
+    dl_status_g, dl_bytes_g, dl_h_g = download(jid_g)
+    check("G5 下载 200、长度正确、SHA-256 与任务结果一致",
+          dl_status_g == 200 and len(dl_bytes_g) == g_len
+          and sha256_hex(dl_bytes_g) == res_g.get("sha256")
+          and dl_h_g.get("X-Result-Sha256") == res_g.get("sha256"),
+          f"status={dl_status_g} len={len(dl_bytes_g)} sha={sha256_hex(dl_bytes_g)[:16]}")
+    if fv_mode == "chunk_digests" and C > 0:
+        checked_g, bad_g, detail_g = verify_download_against_chunks(
+            dl_bytes_g, g_start, g_end, chunks_by_index, C)
+        check("G6 下载中所有完整位置块均与 chunks.json 摘要独立一致",
+              bad_g == 0 and checked_g > 50,
+              f"checked_full_chunks={checked_g} bad={bad_g} detail={detail_g[:5]}")
+        expect_blocks_g = (g_end - 1) // C - g_start // C + 1
+        check("G7 服务端终验覆盖的块数与区间相交分块数一致（含两个边界块）",
+              fv_g.get("blocks_checked") == expect_blocks_g,
+              f"blocks={fv_g.get('blocks_checked')} expect={expect_blocks_g}")
+        check("G8 演示前提：运行中的归档确为无整份副本的 v2（API 元数据）",
+              arch.get("format", "").startswith("cold-video-stripes-v2")
+              and arch.get("video_file") is None and arch.get("video_copy") is False,
+              f"format={arch.get('format')} video_file={arch.get('video_file')!r}")
+    else:
+        print("      （旧归档模式：G6–G8 的分块独立复核/无副本断言跳过；片内截取与原片终验已由 G1–G5 覆盖）")
+    print(f"      G 区间 [{g_start},{g_end}) = {g_len} B，用时 {job_g['elapsed_ms']} ms，"
+          f"终验 {fv_g.get('blocks_checked')} 块 / {fv_g.get('bytes_hashed')} B")
 
     # ---- 汇总 ----
     print(f"\n=== 结果：{PASS} 通过 / {FAIL} 失败 ===")
